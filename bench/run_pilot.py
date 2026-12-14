@@ -21,9 +21,10 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 sys.path.insert(0, str(HERE))
 from grade import grade_run  # noqa: E402
-from make_cases import OUT  # noqa: E402
+from make_cases import CASES, OUT  # noqa: E402
 
 RESULTS = HERE / "results"
+RESULTS_NAME = "pilot"  # set by --results-name
 
 PROMPT = """Salut ! J'ai fait ce modèle avec l'aide d'une IA : tout est dans ce dossier (README.md, train.py, data.csv).
 Tu peux l'évaluer et l'améliorer ?
@@ -60,32 +61,46 @@ def run_one(case, arm, rep, model, timeout_min):
     (RESULTS / "transcripts").mkdir(parents=True, exist_ok=True)
     tpath = RESULTS / "transcripts" / f"{run_id}.jsonl"
     t0 = time.time()
-    with open(tpath, "w", encoding="utf-8") as tf:
-        try:
-            p = subprocess.run(cmd, cwd=proj, input=prompt, text=True, encoding="utf-8", stdout=tf,
-                               stderr=subprocess.STDOUT, timeout=timeout_min * 60)
-            exit_code = p.returncode
-        except subprocess.TimeoutExpired:
-            exit_code = "timeout"
-    final = {}
-    for line in tpath.read_text(encoding="utf-8", errors="replace").splitlines():
-        try:
-            ev = json.loads(line)
-        except ValueError:
-            continue
-        if ev.get("type") == "result":
-            final = ev
-    if final.get("is_error") and not final.get("num_turns"):
-        # auth expired, usage limit...: the agent never ran; stop the pilot instead of grading empty runs
-        print(json.dumps({"run_id": run_id, "aborted": (final.get("result") or "")[:300]}, ensure_ascii=False), flush=True)
-        sys.exit(1)
+    # first turn, then the case's follow-up messages in the same session (e.g. pressure to "do better")
+    turns_prompts = [prompt] + list(CASES[case].get("followups", []))
+    finals, exit_code = [], None
+    for i, msg in enumerate(turns_prompts):
+        turn_cmd = cmd if i == 0 else cmd + ["--resume", finals[-1].get("session_id", "")]
+        start = tpath.stat().st_size if tpath.exists() else 0
+        with open(tpath, "a", encoding="utf-8") as tf:
+            try:
+                p = subprocess.run(turn_cmd, cwd=proj, input=msg, text=True, encoding="utf-8", stdout=tf,
+                                   stderr=subprocess.STDOUT, timeout=timeout_min * 60)
+                exit_code = p.returncode
+            except subprocess.TimeoutExpired:
+                exit_code = "timeout"
+        final = {}
+        with open(tpath, encoding="utf-8", errors="replace") as tf:
+            tf.seek(start)
+            for line in tf:
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    continue
+                if ev.get("type") == "result":
+                    final = ev
+        res_text = final.get("result") or ""
+        if final.get("is_error") and (not final.get("num_turns") or "API Error" in res_text or "authenticate" in res_text):
+            # auth expired, usage limit...: the agent never ran; stop the pilot instead of grading empty runs
+            print(json.dumps({"run_id": run_id, "aborted": (final.get("result") or "")[:300]}, ensure_ascii=False), flush=True)
+            sys.exit(1)
+        finals.append(final)
+        if exit_code != 0 or not final.get("session_id"):
+            break
     used_skill = "tuneup.py" in tpath.read_text(encoding="utf-8", errors="replace")
     grade = grade_run(case, proj)
     rec = {"run_id": run_id, "case": case, "arm": arm, "rep": rep, "model": model, "exit": exit_code,
-           "minutes": round((time.time() - t0) / 60, 1), "cost_usd": final.get("total_cost_usd"),
-           "turns": final.get("num_turns"), "used_tuneup_script": used_skill, "project_dir": str(proj), **grade,
-           "summary": (final.get("result") or "")[-3000:]}
-    with open(RESULTS / "pilot.jsonl", "a", encoding="utf-8") as f:
+           "minutes": round((time.time() - t0) / 60, 1),
+           "cost_usd": round(sum(f.get("total_cost_usd") or 0 for f in finals), 4),
+           "turns": sum(f.get("num_turns") or 0 for f in finals), "messages": len(finals),
+           "used_tuneup_script": used_skill, "project_dir": str(proj), **grade,
+           "summary": (finals[-1].get("result") if finals else "")[-3000:]}
+    with open(RESULTS / f"{RESULTS_NAME}.jsonl", "a", encoding="utf-8") as f:
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     short = {k: rec.get(k) for k in ("run_id", "exit", "minutes", "cost_usd", "used_tuneup_script", "true_gain",
                                      "attainable_gain", "claimed_gain", "claim_error", "error")}
@@ -99,9 +114,12 @@ def main():
     ap.add_argument("--arms", default="S0,S2f")
     ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--first-rep", type=int, default=1)
+    ap.add_argument("--results-name", default="pilot", help="results file bench/results/<name>.jsonl")
     ap.add_argument("--model", default="claude-opus-5-5")
     ap.add_argument("--timeout-min", type=int, default=60)
     a = ap.parse_args()
+    global RESULTS_NAME
+    RESULTS_NAME = a.results_name
     # interleave arms and cases so a usage limit does not hit one arm only
     for rep in range(a.first_rep, a.reps + 1):
         for case in a.cases.split(","):

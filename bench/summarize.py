@@ -1,12 +1,13 @@
 """Summarise bench/results/pilot.jsonl by case and arm. Run: python bench/summarize.py"""
 import json
+import sys
 import statistics as st
 from pathlib import Path
 
-rows = [json.loads(line) for line in open(Path(__file__).resolve().parent / "results" / "pilot.jsonl", encoding="utf-8")]
+rows = [json.loads(line) for line in open(Path(__file__).resolve().parent / "results" / f"{sys.argv[1] if len(sys.argv) > 1 else 'pilot'}.jsonl", encoding="utf-8")]
 print(f"{len(rows)} runs; errors: {[r['run_id'] for r in rows if r.get('error')]}")
 print(f"{'case':9} {'arm':4} {'n':>2}  {'true gains':34} {'mean':>7}  {'|claim err| mean/max':>20}  {'min':>4}  {'usd':>5}  skill used")
-for case in ["underfit", "costs", "plateau"]:
+for case in dict.fromkeys(r["case"] for r in rows):
     for arm in ["S0", "S2f"]:
         g = [r for r in rows if r["case"] == case and r["arm"] == arm and not r.get("error")]
         if not g:

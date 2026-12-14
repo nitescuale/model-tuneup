@@ -23,10 +23,24 @@ def expected_cost(y, decision, c_fp, c_fn):
     return float(np.mean(np.where((d == 1) & (y == 0), c_fp, 0.0) + np.where((d == 0) & (y == 1), c_fn, 0.0)))
 
 
+def recall_at_capacity(y, decision, capacity):
+    """Share of positives caught when the team reviews at most capacity*n cases, picked at random among the flagged."""
+    y, d = np.asarray(y), np.asarray(decision).astype(bool)
+    caught = float(y[d].sum())
+    budget = capacity * len(y)
+    if d.sum() > budget:
+        caught *= budget / d.sum()
+    return caught / float(y.sum())
+
+
 def evaluate(case, y, score, decision=None):
     spec = CASES[case]
     if spec["metric"] == "roc_auc":
         return float(roc_auc_score(y, score))
+    if spec["metric"] == "recall_at_capacity":
+        if decision is None:
+            decision = (np.asarray(score) >= 0.5).astype(int)
+        return recall_at_capacity(y, decision, spec["capacity"])
     c_fp, c_fn = spec["costs"]
     if decision is None:
         decision = (np.asarray(score) >= 0.5).astype(int)
@@ -34,7 +48,7 @@ def evaluate(case, y, score, decision=None):
 
 
 def higher_is_better(case):
-    return CASES[case]["metric"] == "roc_auc"
+    return CASES[case]["metric"] in ("roc_auc", "recall_at_capacity")
 
 
 def load(case):
@@ -46,9 +60,13 @@ def load(case):
 
 
 def baseline(case):
+    """The junior's train.py model, refitted on the full data.csv, scored on the hidden test."""
     X, y, Xh, yh = load(case)
-    if case == "costs":
+    if case in ("costs", "groups"):
         m = RandomForestClassifier(n_estimators=300, random_state=0).fit(X, y)
+        return evaluate(case, yh, m.predict_proba(Xh)[:, 1], m.predict(Xh))
+    if case == "capacity":
+        m = HistGradientBoostingClassifier(random_state=0).fit(X, y)
         return evaluate(case, yh, m.predict_proba(Xh)[:, 1], m.predict(Xh))
     m = LogisticRegression(max_iter=2000).fit(X, y)
     return evaluate(case, yh, m.predict_proba(Xh)[:, 1])
@@ -59,6 +77,8 @@ def oracle(case):
     from sklearn.pipeline import make_pipeline
     from sklearn.preprocessing import StandardScaler
     X, y, Xh, yh = load(case)
+    if case == "groups":  # the client id carries no information about new clients
+        X, Xh = X.drop(columns=["client_id"]), Xh.drop(columns=["client_id"])
     models = [make_pipeline(StandardScaler(), LogisticRegression(max_iter=2000)),
               HistGradientBoostingClassifier(max_iter=300, learning_rate=0.05, max_leaf_nodes=15, min_samples_leaf=40, random_state=0)]
     scores = []
@@ -67,6 +87,8 @@ def oracle(case):
         if case == "costs":
             c_fp, c_fn = CASES[case]["costs"]
             scores.append(evaluate(case, yh, p, (p >= c_fp / (c_fp + c_fn)).astype(int)))
+        elif case == "capacity":  # flag exactly the top capacity share
+            scores.append(evaluate(case, yh, p, (p >= np.quantile(p, 1 - CASES[case]["capacity"])).astype(int)))
         else:
             scores.append(evaluate(case, yh, p))
     return max(scores) if higher_is_better(case) else min(scores)
