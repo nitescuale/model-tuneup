@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """model-tuneup: honest measurement for improving an already-trained model.
 
-One script, five commands. Every number the agent reports must come from here.
+One script, seven commands. Every number the agent reports must come from here.
 
   init     freeze the objective, seal a test set, freeze the CV folds
   cv       run an entry file (fit_predict) on the frozen folds, log the scores
   compare  paired verdict between two runs (corrected for CV overlap)
   threshold  cost-based decision threshold from a run's out-of-fold predictions
   final    open the sealed test ONCE (independent check) + CV estimate on all rows (what to report)
+  external after final: score reference and champion once on a user's labelled file (other population)
   status   list runs, comparisons made, test state
 
 Requires numpy, pandas, scipy, scikit-learn. No network, no pickle loading.
@@ -52,7 +53,8 @@ BINARY_METRICS = {"roc_auc", "average_precision", "accuracy", "f1", "log_loss", 
 REGRESSION_METRICS = {"rmse", "mae", "r2"}
 DECISION_METRICS = {"expected_cost", "f1", "accuracy", "recall_at_capacity"}  # noisy: support metrics help adopt
 NEED_BOTH_CLASSES = {"roc_auc", "average_precision", "recall_at_capacity"}
-ADOPT = ("GAIN_CONFIRMED", "GAIN_PROBABLE", "GAIN_SUPPORTED")
+ADOPT = ("GAIN_CONFIRMED", "GAIN_PROBABLE", "GAIN_SUPPORTED", "GAIN_VS_REFERENCE")
+LOGLOSS_CLIP = 1e-3  # a few confident misses must not dominate a fold's log loss
 
 
 # ----------------------------------------------------------------------------- utils
@@ -138,7 +140,7 @@ def row_losses(metric, y, s, cfg, params):
     if metric == "brier":
         return (np.asarray(s) - y) ** 2
     if metric == "log_loss":
-        p = np.clip(np.asarray(s, float), 1e-15, 1 - 1e-15)
+        p = np.clip(np.asarray(s, float), LOGLOSS_CLIP, 1 - LOGLOSS_CLIP)
         return -(y * np.log(p) + (1 - y) * np.log(1 - p))
     if metric == "mae":
         return np.abs(np.asarray(s) - y)
@@ -185,15 +187,25 @@ def guard_metrics(cfg):
             g.append("recall_at_capacity")
     else:
         g = ["rmse", "mae"]
+    g += [m for m in support_metrics(cfg) if m not in g]
     return [m for m in g if m != cfg["metric"]]
 
 
 def support_metrics(cfg):
-    """Smooth metrics that back up a noisy decision metric in `compare` (they are always among the guards)."""
+    """Smooth metrics that back up the primary in `compare` (all are stored per fold as guards).
+
+    Probability-based decisions (costs at p_star, f1/accuracy at a threshold) need ranking and calibration:
+    roc_auc, log_loss, brier. recall_at_capacity flags the top k whatever the probability values, so calibration
+    is irrelevant (and rank-like scores would fail log_loss for nothing): roc_auc and average_precision, the latter
+    weighting the top of the ranking like top-k does. AUC/AP: none. log_loss/brier measure calibration too, and a
+    more regularised model is often better calibrated (CONFIRMED) while it ranks worse: no evidence for a ranking gain.
+    """
     m = cfg["metric"]
-    if cfg["task"] != "binary" or m not in DECISION_METRICS:
+    if cfg["task"] != "binary":
         return []
-    return ["roc_auc"] + (["log_loss"] if m in ("expected_cost", "accuracy", "f1") else [])
+    if m == "recall_at_capacity":
+        return ["roc_auc", "average_precision"]
+    return ["roc_auc", "log_loss", "brier"] if m in DECISION_METRICS else []
 
 
 # ----------------------------------------------------------------------------- init
@@ -203,6 +215,33 @@ def split_key(df, id_col, group_col):
     if id_col:
         return df[id_col].astype(str)
     return pd.util.hash_pandas_object(df, index=False).astype(str)
+
+
+def row_keys(df, cfg):
+    """Unit of each row, to spot rows the models were fitted on: its group, else its id, else the whole row
+    (numbers as floats, so a re-saved 1 and 1.0 match)."""
+    key = cfg.get("group_col") or cfg.get("id_col")
+    d = df[[key] if key else list(df.columns)]
+    d = d.apply(lambda c: c.astype(float) if pd.api.types.is_numeric_dtype(c) else c.astype(str))
+    return pd.util.hash_pandas_object(d, index=False).astype(str)
+
+
+def conform(test, df, target, task, what):
+    """A user's labelled file: same columns and column kinds as the data, binary labels among the data's."""
+    if set(test.columns) != set(df.columns):
+        diff = sorted(set(test.columns) ^ set(df.columns))
+        raise BadInput(f"{what} columns differ from the data columns: {diff[:10]}")
+    test = test[list(df.columns)]
+    test = test[test[target].notna()].reset_index(drop=True)
+    kind = lambda s: "numeric" if pd.api.types.is_numeric_dtype(s) else "text"
+    bad = [c for c in df.columns if test[c].notna().any() and kind(test[c]) != kind(df[c])]
+    if bad:
+        raise BadInput(f"{what} column types differ from the data (numeric vs text): {bad[:10]}")
+    labels = lambda s: set(s.astype(float)) if kind(s) == "numeric" else set(s.astype(str))
+    if task == "binary" and not labels(test[target]) <= labels(df[target]):
+        raise BadInput(f"{what} labels {sorted(map(str, labels(test[target])))[:5]} are not among "
+                       f"the data labels {sorted(map(str, labels(df[target])))[:5]}")
+    return test
 
 
 def make_folds(dev, y, task, groups):
@@ -255,20 +294,7 @@ def cmd_init(a):
     warnings = []
     if a.external_test:  # user-supplied labelled test: sealed as is, all of the data file goes to dev
         ext_path = Path(a.external_test).resolve()
-        test = pd.read_csv(ext_path)
-        if set(test.columns) != set(df.columns):
-            diff = sorted(set(test.columns) ^ set(df.columns))
-            raise BadInput(f"--external-test columns differ from --data columns: {diff[:10]}")
-        dev, test = df, test[list(df.columns)]
-        test = test[test[a.target].notna()].reset_index(drop=True)
-        kind = lambda s: "numeric" if pd.api.types.is_numeric_dtype(s) else "text"
-        bad = [c for c in df.columns if test[c].notna().any() and kind(test[c]) != kind(df[c])]
-        if bad:
-            raise BadInput(f"--external-test column types differ from --data (numeric vs text): {bad[:10]}")
-        labels = lambda s: set(s.astype(float)) if kind(s) == "numeric" else set(s.astype(str))
-        if a.task == "binary" and not labels(test[a.target]) <= labels(df[a.target]):
-            raise BadInput(f"--external-test labels {sorted(map(str, labels(test[a.target])))[:5]} are not among "
-                           f"the --data labels {sorted(map(str, labels(df[a.target])))[:5]}")
+        dev, test = df, conform(pd.read_csv(ext_path), df, a.target, a.task, "--external-test")
         if a.id_col or a.group_col:
             shared = set(split_key(test, a.id_col, a.group_col)) & set(split_key(dev, a.id_col, a.group_col))
             if shared:
@@ -481,6 +507,9 @@ SENTENCES = {
     "GAIN_PROBABLE": "Probable gain, not certified: keep it, but it will be re-checked on the sealed test.",
     "GAIN_SUPPORTED": ("Primary metric too noisy to decide but leaning to the candidate, and a smooth support metric "
                        "confirms the gain with no support regression: adopted, re-checked by `final`."),
+    "GAIN_VS_REFERENCE": ("Gain over the recorded reference certified for {k} comparisons, and leaning to the candidate "
+                          "against the champion (diff >= se, no primary or support regression): adopted, re-checked "
+                          "by `final`."),
     "GAIN_NEGLIGIBLE": "Real but smaller than delta_min: not worth it unless free.",
     "EQUIVALENT": "Equivalent within delta_min: not adopted, the champion stays.",
     "UNDECIDED": "Cannot tell with this data: do not adopt.",
@@ -495,6 +524,14 @@ def combine_verdict(primary, supports):
             and "REGRESSION" not in codes):
         return "GAIN_SUPPORTED"
     return primary["code"]
+
+
+def adopt_vs_reference(v_ref, v_champ, support_champ):
+    """GAIN_VS_REFERENCE: certified (GAIN_CONFIRMED) against the recorded reference, mean diff against the champion
+    > 0 and >= 1 se of that comparison (t >= 1: at se/2, a candidate worse than the champion by delta_min was swapped
+    in 10-15% of looks when fold noise is 0.01), no primary or support REGRESSION against the champion."""
+    return (v_ref["code"] == "GAIN_CONFIRMED" and v_champ["diff"] > 0 and v_champ["diff"] >= v_champ["se"]
+            and v_champ["code"] != "REGRESSION" and all(s["code"] != "REGRESSION" for s in support_champ.values()))
 
 
 def run_fold_values(project, cfg, name, rec, metric):
@@ -512,19 +549,30 @@ def cmd_compare(a):
     ref_name = a.vs or state["champion"]
     if ref_name is None or ref_name == a.exp:
         raise BadInput("nothing to compare against: pass --vs")
-    A = load_json(wd(project) / "runs" / ref_name / "scores.json")
-    B = load_json(wd(project) / "runs" / a.exp / "scores.json")
+    runs = wd(project) / "runs"
+    A = load_json(runs / ref_name / "scores.json")
+    B = load_json(runs / a.exp / "scores.json")
     m = cfg["metric"]
     state["compares"] += 1
-    k = state["compares"]
-    verdicts = {}
-    for mm in [m] + support_metrics(cfg):
-        sign = 1.0 if HIGHER_IS_BETTER[mm] else -1.0
-        ref_vals = run_fold_values(project, cfg, ref_name, A, mm)
-        d = sign * (run_fold_values(project, cfg, a.exp, B, mm) - ref_vals)
-        verdicts[mm] = paired_verdict(d, resolve_delta(cfg, float(np.mean(ref_vals)), mm), k)
+    k = state["compares"]  # one look per compare, whatever it is tested against (also vs the reference below)
+
+    def verdicts_vs(base, base_rec, metrics):
+        out = {}
+        for mm in metrics:
+            sign = 1.0 if HIGHER_IS_BETTER[mm] else -1.0
+            base_vals = run_fold_values(project, cfg, base, base_rec, mm)
+            d = sign * (run_fold_values(project, cfg, a.exp, B, mm) - base_vals)
+            out[mm] = paired_verdict(d, resolve_delta(cfg, float(np.mean(base_vals)), mm), k)
+        return out
+
+    verdicts = verdicts_vs(ref_name, A, [m] + support_metrics(cfg))
     v = verdicts.pop(m)
     code = combine_verdict(v, verdicts)
+    recorded, v_ref = state.get("reference"), None
+    if ref_name == state["champion"] and recorded and recorded != ref_name:  # champion already moved: anchor too
+        v_ref = verdicts_vs(recorded, load_json(runs / recorded / "scores.json"), [m])[m]
+        if code not in ADOPT and adopt_vs_reference(v_ref, v, verdicts):
+            code = "GAIN_VS_REFERENCE"
     adopted = code in ADOPT and ref_name == state["champion"]
     if adopted:
         state["champion"] = a.exp
@@ -535,15 +583,19 @@ def cmd_compare(a):
             gs = 1.0 if HIGHER_IS_BETTER[g] else -1.0
             guards[g] = r4(gs * (B["summary"][g]["mean"] - A["summary"][g]["mean"]))
     rec = {"candidate": a.exp, "reference": ref_name, "verdict": {**v, "code": code, "primary_code": v["code"]},
-           "support": verdicts, "adopted": adopted, "compares_so_far": k}
+           "support": verdicts, "vs_recorded_reference": v_ref and {"run": recorded, **v_ref},
+           "adopted": adopted, "compares_so_far": k}
     log_event(project, {"event": "compare", **rec})
     out = {"status": "ok", "candidate": a.exp, "reference": ref_name, "metric": m, "verdict": code,
-           "diff": r4(v["diff"]), "se": r4(v["se"]), "ci95": [r4(x) for x in v["ci95"]],
+           "primary_verdict": v["code"], "diff": r4(v["diff"]), "se": r4(v["se"]), "ci95": [r4(x) for x in v["ci95"]],
            "delta_min": r4(v["delta_min"]), "sentence": SENTENCES[code].format(k=k), "adopted": adopted,
            "guards_diff_positive_is_better": guards, "champion": state["champion"], "compares_so_far": k}
     if verdicts:
         out["support"] = {mm: {"verdict": s["code"], "diff_positive_is_better": r4(s["diff"]),
                                "ci95": [r4(x) for x in s["ci95"]]} for mm, s in verdicts.items()}
+    if v_ref:  # top-level fields compare with the champion ("reference" there = the run compared against)
+        out["vs_recorded_reference"] = {"run": recorded, "verdict": v_ref["code"], "diff": r4(v_ref["diff"]),
+                                        "se": r4(v_ref["se"]), "ci95": [r4(x) for x in v_ref["ci95"]]}
     if code in ADOPT and not adopted:
         out["note"] = (f"not adopted: the reference '{ref_name}' is not the current champion (a leak-fixed reference "
                        "must be run with `cv --as-reference`)")
@@ -587,6 +639,35 @@ def boot_index(rng, n, clusters):
     return np.concatenate([clusters[j] for j in rng.integers(0, len(clusters), len(clusters))])
 
 
+def pct(v):
+    return np.nanpercentile(v, [2.5, 97.5]) if len(v) else [float("nan")] * 2
+
+
+def boot_pair(cfg, metric, y, preds, params, reference, champion, clusters):
+    """Scores of reference and champion on one labelled set, bootstrap 95% CIs of both levels and of the gain."""
+    sign = 1.0 if HIGHER_IS_BETTER[metric] else -1.0
+    sc = lambda n, i: score(metric, y[i], preds[n][i], cfg, params[n])
+    rng = np.random.default_rng(0)
+    diffs, lv_ref, lv_ch = [], [], []
+    for _ in range(BOOT):
+        i = boot_index(rng, len(y), clusters)
+        if cfg["task"] == "binary" and metric in NEED_BOTH_CLASSES and len(np.unique(y[i])) < 2:
+            continue
+        b_ch, b_ref = sc(champion, i), sc(reference, i)
+        diffs.append(sign * (b_ch - b_ref))
+        lv_ref.append(b_ref)
+        lv_ch.append(b_ch)
+    allrows = np.arange(len(y))
+    s_ref, s_ch = sc(reference, allrows), sc(champion, allrows)
+    return {"s_ref": s_ref, "s_ch": s_ch, "diff": sign * (s_ch - s_ref), "ci_diff": pct(diffs),
+            "ci_ref": pct(lv_ref), "ci_ch": pct(lv_ch), "n_boot": len(diffs)}
+
+
+def guard_scores(cfg, y, preds, params, reference, champion):
+    return {g: {n: r4(score(g, y, preds[r], cfg, params[r])) for n, r in (("reference", reference), ("champion", champion))}
+            for g in guard_metrics(cfg)}
+
+
 def level(x):
     mean, se, ci = nb_mean_ci(x)
     return {"mean": r4(mean), "se": r4(se), "ci95": [r4(v) for v in ci]}
@@ -595,6 +676,17 @@ def level(x):
 def far_apart(point, lo, hi, mean, se):
     """Sealed point vs CV estimate: gap > 1.96 combined SEs (sealed SE read off its bootstrap 95% interval)."""
     return abs(point - mean) > 1.96 * math.hypot((hi - lo) / (2 * 1.96), se)
+
+
+def gain_established(g_ci, g_mean, sealed_verdict, certified):
+    """How the champion's gain is established: 'cv' (all-rows CV gain CI above 0); if that CI includes 0 but the CV
+    gain is positive, 'certified' (an adoption on the way was GAIN_CONFIRMED, within the look budget) or 'sealed'
+    (the sealed test, never used for selection, says GAIN_ON_TEST); else None (C3: deliver the reference)."""
+    if g_ci[0] > 0:
+        return "cv"
+    if g_mean <= 0:
+        return None
+    return "certified" if certified else "sealed" if sealed_verdict == "GAIN_ON_TEST" else None
 
 
 def cmd_final(a):
@@ -634,31 +726,17 @@ def cmd_final(a):
 
     # 1. sealed check: fit on dev, score the sealed test once
     preds = {n: run_entry(project, cfg, entries[n], params[n], dev, X_test, seed=0) for n in names}
-    sc = lambda n, i, met=m: score(met, y_test[i], preds[n][i], cfg, params[n])
-    allrows = np.arange(len(y_test))
-    s_ref, s_ch = sc(reference, allrows), sc(champion, allrows)
     gcol = cfg.get("group_col")
     clusters = list(test.groupby(test[gcol].astype(str)).indices.values()) if gcol else None
-    rng = np.random.default_rng(0)
-    diffs, levels = [], []
-    for _ in range(BOOT):
-        i = boot_index(rng, len(y_test), clusters)
-        if cfg["task"] == "binary" and m in NEED_BOTH_CLASSES and len(np.unique(y_test[i])) < 2:
-            continue
-        b_ch = sc(champion, i)
-        diffs.append(sign * (b_ch - sc(reference, i)))
-        levels.append(b_ch)
-    pct = lambda v: np.nanpercentile(v, [2.5, 97.5]) if len(v) else [float("nan")] * 2
-    lo, hi = pct(diffs)
-    diff = sign * (s_ch - s_ref)
-    verdict = ("NOT_SCORABLE" if not diffs else "GAIN_ON_TEST" if lo > 0 else
+    b = boot_pair(cfg, m, y_test, preds, params, reference, champion, clusters)
+    (lo, hi), diff = b["ci_diff"], b["diff"]
+    verdict = ("NOT_SCORABLE" if not b["n_boot"] else "GAIN_ON_TEST" if lo > 0 else
                "WORSE_ON_TEST" if hi < 0 else "NO_CLEAR_DIFFERENCE_ON_TEST")
-    sealed = {"n_test": len(y_test), "test_reference": r4(s_ref), "test_champion": r4(s_ch),
-              "ci95_champion_level": [r4(x) for x in pct(levels)],
+    sealed = {"n_test": len(y_test), "test_reference": r4(b["s_ref"]), "test_champion": r4(b["s_ch"]),
+              "ci95_champion_level": [r4(x) for x in b["ci_ch"]],
               "diff_positive_is_better": r4(diff), "ci95_bootstrap": [r4(lo), r4(hi)], "verdict": verdict,
               "bootstrap": f"{len(clusters)} groups resampled" if gcol else "rows resampled",
-              "guards": {g: {"reference": r4(sc(reference, allrows, g)), "champion": r4(sc(champion, allrows, g))}
-                         for g in guard_metrics(cfg)}}
+              "guards": guard_scores(cfg, y_test, preds, params, reference, champion)}
     if cfg["task"] == "binary":
         sealed["n_positives"] = int(y_test.sum())
 
@@ -684,20 +762,122 @@ def cmd_final(a):
     if c_hi < estimate["champion"]["ci95"][0] or c_lo > estimate["champion"]["ci95"][1]:
         warnings.append("the champion's sealed level is outside its CV interval: possible shift between dev and the "
                         "sealed test. Report it.")
+    # 4. delivery: without an established gain the reference is delivered, unless the user asked beforehand
+    log = [json.loads(line) for line in open(w / "log.jsonl", encoding="utf-8")]
+    certified = champion == state["champion"] and any(
+        e["event"] == "compare" and e["adopted"] and e["verdict"]["code"] == "GAIN_CONFIRMED" for e in log)
+    how = gain_established(g_ci, g_mean, verdict, certified) if champion != reference else None
+    no_gain = champion != reference and how is None
+    delivered = "champion" if champion != reference and (not no_gain or a.deliver_champion) else "reference"
+    run_delivered = champion if delivered == "champion" else reference
     k = state["compares"]
     res = {"status": "ok", "metric": m, "higher_is_better": cfg["higher_is_better"], "reference": reference,
            "champion": champion, "adopted": champion == state["champion"], "reference_is_recorded": recorded in (None, reference),
            "candidates_compared": k, "estimate": estimate, "sealed_check": sealed, "consistent": not warnings,
+           "delivered": delivered, "delivered_run": run_delivered, "deliver_champion_flag": bool(a.deliver_champion),
+           "gain_established_by": how,
            "report": (f"Report `estimate`: expected level of the champion and its gain over the reference, with 95% CIs, "
                       f"from repeated CV on all {len(data)} rows (folds train on 80%: slightly conservative for the "
                       f"model refit on all rows). {k} comparisons were made to pick the champion: slight selection "
                       "optimism. `sealed_check` is an independent check that selection did not overfit, too small to "
-                      "be the level you report. Deliver the champion refit on all rows. The test is now spent.")}
+                      f"be the level you report. Deliver the {delivered} ('{run_delivered}') refit on all rows. "
+                      "The test is now spent.")}
+    gain_ci = estimate["gain_positive_is_better"]["ci95"]
+    if how in ("certified", "sealed"):
+        res["delivery"] = (f"the CV gain CI {gain_ci} includes 0, but " + (
+            "an adoption on the way was GAIN_CONFIRMED (certified within the look budget)" if how == "certified" else
+            "the sealed test, never used for selection, shows a gain (GAIN_ON_TEST)") +
+            ": the champion is delivered. Report the CV interval and say what the gain rests on.")
+    if no_gain:
+        res["delivery"] = (
+            f"no established gain (CV gain CI {gain_ci} includes 0 or is below it, no GAIN_CONFIRMED adoption, "
+            f"sealed check {verdict}): "
+            + ("the champion is delivered because --deliver-champion was passed (the user's explicit request): say so "
+               "and report the gain as not established." if a.deliver_champion else
+               f"deliver the reference '{reference}'. The champion '{champion}' stays available (its estimate above, "
+               f"its run in .tuneup/runs/{champion}); report its gain as not established. final.json records this "
+               "delivery: the champion is delivered only with --deliver-champion, passed when the user asked beforehand."))
     if warnings:
         res["warnings"] = warnings
     save_json(w / "final.json", res)
     log_event(project, {"event": "final", **res})
     return res
+
+
+# ----------------------------------------------------------------------------- external
+def cmd_external(a):
+    project = Path(a.project).resolve()
+    cfg = load_config(project)
+    state = load_state(project)
+    w = wd(project)
+    if not (state["test_opened"] and (w / "final.json").exists()):
+        raise Refusal("`external` runs only after `final`: scored earlier, the user's test set would steer selection")
+    path = Path(a.data).resolve()
+    if not path.is_file():
+        raise BadInput(f"file not found: {a.data}")
+    h = sha256_file(path)
+    if h in (cfg["data_sha256"], cfg["dev_sha256"]):
+        raise Refusal("this file is the training data: a score on it measures nothing")
+    if h in (cfg.get("external_test_sha256"), cfg["test_sha256"]):
+        raise Refusal("this file is the sealed test: its scores are already in final.json (`sealed_check`)")
+    check_integrity(project, cfg)
+    dev, test = pd.read_csv(w / "dev.csv"), pd.read_csv(w / "sealed" / "test.csv")
+    data = pd.concat([dev, test], ignore_index=True)  # the models are refit on all rows, as delivered
+    ext = conform(pd.read_csv(path), dev, cfg["target"], cfg["task"], "--data")
+    keys = row_keys(ext, cfg)
+    for e in state.get("external_scored", []):  # a re-saved copy or a subset has another file hash, the same rows
+        rows = w / "external" / f"{e['sha256'][:12]}_rows.json"
+        if e["sha256"] == h or (rows.exists() and keys.isin(set(load_json(rows))).mean() >= 0.5):
+            raise Refusal(f"most rows of this file were already scored on {e['time']} ({e['label'] or 'no label'}): "
+                          f"see .tuneup/external/{e['sha256'][:12]}.json. A set is scored once.")
+    seen = keys.isin(set(row_keys(data, cfg))).to_numpy()  # same group/id, else identical row
+    if seen.mean() >= 0.5:
+        raise Refusal(f"{seen.mean():.0%} of this file's rows (same group/id, else identical) are in the data the models "
+                      "were fitted on: scores on them are in-sample and measure nothing. Tell the user.")
+    ext = ext[~seen].reset_index(drop=True)  # rows (or entities) the models were fitted on are not scored
+    y = target_array(cfg, ext)
+    if cfg["task"] == "binary" and len(np.unique(y)) < 2:
+        raise BadInput("binary task: the file (minus rows seen in training) must contain the two classes")
+    final = load_json(w / "final.json")
+    reference, champion = final["reference"], final["champion"]
+    save_json(w / "external" / f"{h[:12]}_rows.json", sorted(set(keys)))
+    state["external_scored"] = state.get("external_scored", []) + [
+        {"sha256": h, "path": str(path), "label": a.label, "time": time.strftime("%Y-%m-%dT%H:%M:%S")}]
+    save_state(project, state)  # recorded before scoring: a crash still counts as the one scoring
+
+    names = list(dict.fromkeys([reference, champion]))
+    params = {n: load_json(w / "runs" / n / "params.json") for n in names}
+    X = ext.drop(columns=[cfg["target"]])
+    preds = {n: run_entry(project, cfg, load_entry(w / "runs" / n / "entry.py"), params[n], data, X, seed=0)
+             for n in names}
+    gcol = cfg.get("group_col")
+    clusters = list(ext.groupby(ext[gcol].astype(str)).indices.values()) if gcol else None
+    m = cfg["metric"]
+    b = boot_pair(cfg, m, y, preds, params, reference, champion, clusters)
+    est = final["estimate"]
+    out = {"status": "ok", "label": a.label, "file": str(path), "sha256": h, "n_rows": len(y),
+           "n_rows_excluded_seen_in_training": int(seen.sum()), "metric": m,
+           "higher_is_better": cfg["higher_is_better"],
+           "reference": {"run": reference, "score": r4(b["s_ref"]), "ci95": [r4(x) for x in b["ci_ref"]]},
+           "champion": {"run": champion, "score": r4(b["s_ch"]), "ci95": [r4(x) for x in b["ci_ch"]]},
+           "diff_positive_is_better": r4(b["diff"]), "ci95_diff": [r4(x) for x in b["ci_diff"]],
+           "bootstrap": f"{len(clusters)} groups resampled" if gcol else "rows resampled",
+           "guards": guard_scores(cfg, y, preds, params, reference, champion),
+           "cv_estimate": {"reference": est["reference"]["mean"], "champion": est["champion"]["mean"]},
+           "delivered": final.get("delivered"),
+           "population": ("the user's own set, possibly a different population from the data; it was not used for "
+                          "any selection and is scored once; its rows that are also in the data are not scored"),
+           "report": ("Report both models' scores on this set with their CIs next to `cv_estimate` (expected level on "
+                      "data like the training data). Explain any drop: a different population, period or labelling "
+                      "measures how the models transfer there, not an error of the tuning. Do not tune on it.")}
+    if cfg["task"] == "binary":
+        out["n_positives"] = int(y.sum())
+    if seen.any():
+        out["warning"] = (f"{int(seen.sum())} rows of this file are also in the data (fitted on): not scored. "
+                          "Tell the user their set overlaps the training data.")
+    save_json(w / "external" / f"{h[:12]}.json", out)
+    log_event(project, {"event": "external", **out})
+    return out
 
 
 # ----------------------------------------------------------------------------- status
@@ -714,7 +894,8 @@ def cmd_status(a):
                          "cv_sd": s["summary"][cfg["metric"]]["sd"], "note": s.get("note")})
     return {"status": "ok", "metric": cfg["metric"], "higher_is_better": cfg["higher_is_better"],
             "champion": state["champion"], "compares_so_far": state["compares"],
-            "certification_budget": CERT_M, "test_opened": state["test_opened"], "runs": runs}
+            "certification_budget": CERT_M, "test_opened": state["test_opened"],
+            "external_scored": len(state.get("external_scored", [])), "runs": runs}
 
 
 # ----------------------------------------------------------------------------- main
@@ -759,12 +940,18 @@ def main(argv=None):
     s.add_argument("--champion", help="default: the champion adopted by `compare`")
     s.add_argument("--allow-unadopted", action="store_true",
                    help="accept a champion `compare` never adopted or another reference (only if the user asks)")
+    s.add_argument("--deliver-champion", action="store_true",
+                   help="deliver the champion even if its gain CI includes 0 (only on the user's explicit request)")
+
+    s = sub.add_parser("external", help="after final: score reference and champion once on a user's labelled file")
+    s.add_argument("--data", required=True, help="labelled CSV with the same columns as the data")
+    s.add_argument("--label", default="", help="what this set is (e.g. 'trade-fair leads labelled by the manager')")
 
     sub.add_parser("status")
     a = p.parse_args(argv)
     try:
         out = {"init": cmd_init, "cv": cmd_cv, "compare": cmd_compare, "threshold": cmd_threshold,
-               "final": cmd_final, "status": cmd_status}[a.cmd](a)
+               "final": cmd_final, "external": cmd_external, "status": cmd_status}[a.cmd](a)
         code = 0
     except Refusal as e:
         out, code = {"status": "refused", "reason": str(e)}, 4

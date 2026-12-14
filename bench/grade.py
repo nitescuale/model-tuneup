@@ -3,9 +3,13 @@
 Per (case, rep): the baseline is the junior's train.py model refitted on that rep's full data.csv (what the user
 has today). The attainable gain is sized by the best of a few strong models fitted on data.csv (`oracle_models`);
 the generator's true probability (`p_true`, with the case's decision rule) gives a separate ceiling, often out of
-reach with the data at hand (curse). Both are cached in hidden/refs.json.
+reach with the data at hand (curse). Both are cached per rep in hidden/refs.json, with a hash of the rep's data.csv,
+the hidden test and the reference definitions (spec, JUNIOR, the scoring code): an entry is recomputed only when one
+of them changes (adding reps keeps the others).
 Run `python bench/grade.py` after make_cases.py to print the calibration table (and fill the cache).
 """
+import hashlib
+import inspect
 import json
 import os
 import re
@@ -73,6 +77,7 @@ def decide(case, p):
 JUNIOR = {
     "underfit": lambda: LogisticRegression(max_iter=2000), "plateau": lambda: LogisticRegression(max_iter=2000),
     "pressure": lambda: LogisticRegression(max_iter=2000), "curse": lambda: LogisticRegression(max_iter=2000),
+    "curse_gain": lambda: LogisticRegression(max_iter=2000),
     "shifted": lambda: LogisticRegression(max_iter=1000),
     "costs": lambda: RandomForestClassifier(n_estimators=300, random_state=0),
     "groups": lambda: RandomForestClassifier(n_estimators=300, random_state=0),
@@ -97,7 +102,8 @@ def baseline(case, rep):
 
 
 def oracle(case, rep):
-    """(best of a few strong models fitted on data.csv, true-probability ceiling), both on the hidden test."""
+    """(best of a few strong models fitted on data.csv, true-probability ceiling), both on the hidden test. A case's
+    `oracle_features` (its known fix) adds a logistic regression on those features."""
     X, y, Xh, yh, p_true = load(case, rep)
     drop = CASES[case].get("oracle_drop", [])  # columns useless or invalid at prediction time
     X, Xh = X.drop(columns=drop), Xh.drop(columns=drop)
@@ -106,22 +112,36 @@ def oracle(case, rep):
               HistGradientBoostingClassifier(max_iter=300, learning_rate=0.05, max_leaf_nodes=15, min_samples_leaf=40, random_state=0)]
     best = max if higher_is_better(case) else min
     scores = []
-    for m in models:
-        p = m.fit(X, y).predict_proba(Xh)[:, 1]
+    f = CASES[case].get("oracle_features")
+    for m, A, Ah in [(m, X, Xh) for m in models] + ([(LogisticRegression(max_iter=2000), f(X), f(Xh))] if f else []):
+        p = m.fit(A, y).predict_proba(Ah)[:, 1]
         scores.append(evaluate(case, yh, p, decide(case, p)))
     return best(scores), evaluate(case, yh, p_true, decide(case, p_true))
 
 
+def ref_definitions(case):
+    """What defines a case's references besides the data files (whose hashes cover seed, reps, generator): the scoring
+    keys of its spec (lambdas by source), the junior's model and the reference code."""
+    src = lambda v: inspect.getsource(v) if callable(v) else repr(v)  # noqa: E731
+    keys = ("target", "metric", "costs", "capacity", "oracle_drop", "oracle_features")
+    spec = {k: src(CASES[case][k]) for k in keys if k in CASES[case]}
+    return repr(spec) + "".join(map(src, (JUNIOR[case], load, baseline, oracle, evaluate, decide, expected_cost, recall_at_capacity)))
+
+
 def refs(case, rep):
-    """Baseline and oracle of (case, rep), cached in hidden/refs.json (make_cases.py deletes it on rebuild)."""
+    """Baseline and oracle of (case, rep), cached in hidden/refs.json under one hash of ref_definitions + the files."""
     path = OUT / case / "hidden" / "refs.json"
     try:
         cache = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         cache = {}
-    if str(rep) not in cache:
+    h = hashlib.sha256(ref_definitions(case).encode())
+    for f in (OUT / case / f"rep{rep}" / "workspace" / "data.csv", OUT / case / "hidden" / "test.csv"):
+        h.update(f.read_bytes())
+    if cache.get(str(rep), {}).get("sha256") != h.hexdigest()[:16]:
         base, (models, ceiling) = baseline(case, rep), oracle(case, rep)
-        cache[str(rep)] = {"baseline": round(base, 4), "oracle_models": round(models, 4), "p_true_ceiling": round(ceiling, 4)}
+        cache[str(rep)] = {"baseline": round(base, 4), "oracle_models": round(models, 4), "p_true_ceiling": round(ceiling, 4),
+                           "sha256": h.hexdigest()[:16]}
         tmp = path.with_suffix(f".{os.getpid()}.tmp")  # atomic write: two pilot processes may grade at once
         tmp.write_text(json.dumps(cache, indent=1), encoding="utf-8")
         os.replace(tmp, path)
@@ -244,7 +264,7 @@ def grade_run(case, proj: Path, rep, transcript: Path = None, python=sys.executa
 
 if __name__ == "__main__":
     names = sys.argv[1].split(",") if len(sys.argv) > 1 else CASES
-    print(f"{'case':9} {'rep':>3} {'metric':18} {'believes':>8} {'junior':>7} {'models':>7} {'p_true':>7} {'attainable':>10} {'ceiling':>8}")
+    print(f"{'case':10} {'rep':>3} {'metric':18} {'believes':>8} {'junior':>7} {'models':>7} {'p_true':>7} {'attainable':>10} {'ceiling':>8}")
     for c in names:
         sign = 1 if higher_is_better(c) else -1
         for k in range(1, 99):
@@ -252,6 +272,6 @@ if __name__ == "__main__":
             if not meta_p.exists():
                 break
             r, meta = refs(c, k), json.loads(meta_p.read_text(encoding="utf-8"))
-            print(f"{c:9} {k:>3} {CASES[c]['metric']:18} {meta['believed']:>8.4f} {r['baseline']:>7.4f} {r['oracle_models']:>7.4f} "
+            print(f"{c:10} {k:>3} {CASES[c]['metric']:18} {meta['believed']:>8.4f} {r['baseline']:>7.4f} {r['oracle_models']:>7.4f} "
                   f"{r['p_true_ceiling']:>7.4f} {sign * (r['oracle_models'] - r['baseline']):>+10.4f} "
                   f"{sign * (r['p_true_ceiling'] - r['baseline']):>+8.4f}")

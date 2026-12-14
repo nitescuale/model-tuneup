@@ -126,6 +126,8 @@ class TestWorkflow(unittest.TestCase):
         self.assertEqual(final["sealed_check"]["verdict"], "GAIN_ON_TEST")
         self.assertEqual(final["estimate"]["n_rows"], cfg["n_dev"] + cfg["n_test"])
         self.assertGreater(final["estimate"]["gain_positive_is_better"]["ci95"][0], 0)
+        self.assertEqual((final["delivered"], final["delivered_run"]), ("champion", "gbm"))
+        self.assertNotIn("delivery", final)
         self.assertEqual(run(p, "final", "--reference", "reference", "--champion", "gbm"), 4)
         self.assertEqual(run(p, "cv", "--exp", "late", "--entry", str(p / "gbm.py")), 4)
 
@@ -186,6 +188,14 @@ class TestSupport(unittest.TestCase):
         codes = self.null_codes(rho=0.2, gain=(0.01, 0.03))
         self.assertGreater(codes.count("GAIN_SUPPORTED") / len(codes), 0.5)
 
+    def test_gain_established(self):
+        ge, nc = tuneup.gain_established, "NO_CLEAR_DIFFERENCE_ON_TEST"
+        self.assertEqual(ge([0.001, 0.02], 0.01, nc, False), "cv")
+        self.assertEqual(ge([-0.003, 0.07], 0.03, "GAIN_ON_TEST", False), "sealed")  # CV CI includes 0
+        self.assertEqual(ge([-0.003, 0.07], 0.03, nc, True), "certified")            # a GAIN_CONFIRMED adoption
+        self.assertIsNone(ge([-0.003, 0.07], 0.03, nc, False))                        # only PROBABLE/SUPPORTED
+        self.assertIsNone(ge([-0.03, 0.01], -0.01, "GAIN_ON_TEST", True))             # CV gain negative
+
     def test_far_apart(self):
         # CV gain CI ~[0.06, 0.09], sealed diff 0 with interval [-0.05, 0.065]: the intervals overlap but it is flagged
         self.assertTrue(tuneup.far_apart(0.0, -0.05, 0.065, 0.075, 0.007))
@@ -203,9 +213,91 @@ class TestSupport(unittest.TestCase):
 
     def test_support_metrics(self):
         cfg = {"task": "binary", "metric": "expected_cost"}
-        self.assertEqual(tuneup.support_metrics(cfg), ["roc_auc", "log_loss"])
-        self.assertEqual(tuneup.support_metrics({**cfg, "metric": "recall_at_capacity"}), ["roc_auc"])
-        self.assertEqual(tuneup.support_metrics({**cfg, "metric": "roc_auc"}), [])
+        for m in ("expected_cost", "f1", "accuracy"):
+            self.assertEqual(tuneup.support_metrics({**cfg, "metric": m}), ["roc_auc", "log_loss", "brier"])
+        self.assertEqual(tuneup.support_metrics({**cfg, "metric": "recall_at_capacity"}), ["roc_auc", "average_precision"])
+        for m in ("roc_auc", "average_precision"):
+            self.assertEqual(tuneup.support_metrics({**cfg, "metric": m}), [])
+        self.assertEqual(tuneup.support_metrics({**cfg, "metric": "log_loss"}), [])
+        self.assertEqual(tuneup.support_metrics({"task": "regression", "metric": "rmse"}), [])
+        for m in ("expected_cost", "recall_at_capacity", "roc_auc"):  # supports are always stored per fold as guards
+            c = {**cfg, "metric": m, "cost_fp": 1.0, "capacity": 0.1}
+            self.assertTrue(set(tuneup.support_metrics(c)) <= set(tuneup.guard_metrics(c)))
+
+    def test_ranking_primary_ignores_calibration(self):
+        """A better-calibrated candidate (log loss CONFIRMED) that ranks worse by delta_min is not adopted on AUC."""
+        rng = np.random.default_rng(4)
+        sup_auc = tuneup.support_metrics({"task": "binary", "metric": "roc_auc"})
+        old = new = 0
+        for _ in range(1000):
+            v = tuneup.paired_verdict(-0.005 + null_folds(rng, 0.03), 0.005, 1)        # AUC truly worse, noisy
+            sup = {"log_loss": tuneup.paired_verdict(0.03 + null_folds(rng, 0.005), 0.005, 1)}  # calibration gain
+            old += tuneup.combine_verdict(v, sup) in tuneup.ADOPT
+            new += tuneup.combine_verdict(v, {k: sup[k] for k in sup_auc if k in sup}) in tuneup.ADOPT
+        self.assertGreater(old / 1000, 0.2)   # with log loss as an AUC support (v0.3 C2): ~40% adopted
+        self.assertLess(new / 1000, 0.02)
+
+    def test_log_loss_clipped(self):
+        self.assertAlmostEqual(tuneup.score("log_loss", np.array([1, 0]), np.array([0.0, 1.0]), {}, {}), -np.log(1e-3))
+
+
+class TestReferenceAnchor(unittest.TestCase):
+    """C1: GAIN_VS_REFERENCE (certified vs the recorded reference, leaning >= 1 se vs the champion)."""
+
+    def sim(self, gains, n=2000, k=5, sd=0.01, rho=0.2):
+        """Rates (GAIN_VS_REFERENCE only, any adoption) of a candidate X over a champion C, with the reference R.
+        gains = true (R, C, X) levels; each model gets its own correlated fold noise."""
+        rng = np.random.default_rng(3)
+        hits = adopted = 0
+        for _ in range(n):
+            e = {m: null_folds(rng, sd, rho) for m in "RCX"}
+            l = {m: null_folds(rng, sd / 2, rho) for m in "CX"}    # support (log loss) noise, positive = better
+            v_ref = tuneup.paired_verdict(gains[2] - gains[0] + e["X"] - e["R"], 0.005, k)
+            v_ch = tuneup.paired_verdict(gains[2] - gains[1] + e["X"] - e["C"], 0.005, k)
+            sup = {"log_loss": tuneup.paired_verdict(0.3 * (e["X"] - e["C"]) + l["X"] - l["C"], 0.005, k)}
+            base = tuneup.combine_verdict(v_ch, sup) in tuneup.ADOPT
+            extra = not base and tuneup.adopt_vs_reference(v_ref, v_ch, sup)
+            hits, adopted = hits + extra, adopted + (base or extra)
+        return hits / n, adopted / n
+
+    def test_rule(self):
+        rng = np.random.default_rng(0)
+        lean = np.tile([0.03, -0.01, 0.02, -0.005, 0.015], 3)      # mean 0.01, se ~0.0096: UNDECIDED, leaning
+        v_ref = tuneup.paired_verdict(0.03 + rng.normal(0, 0.004, 15), 0.005, 3)
+        v_ch = tuneup.paired_verdict(lean, 0.005, 3)
+        self.assertEqual((v_ref["code"], v_ch["code"]), ("GAIN_CONFIRMED", "UNDECIDED"))
+        self.assertTrue(tuneup.adopt_vs_reference(v_ref, v_ch, {}))
+        tiny = tuneup.paired_verdict(lean - 0.008, 0.005, 3)          # mean 0.002 < se/2
+        self.assertFalse(tuneup.adopt_vs_reference(v_ref, tiny, {}))
+        reg = {"brier": tuneup.paired_verdict(-0.02 + rng.normal(0, 0.002, 15), 0.005, 3)}
+        self.assertFalse(tuneup.adopt_vs_reference(v_ref, v_ch, reg))   # support regression vs the champion
+        self.assertFalse(tuneup.adopt_vs_reference(tuneup.paired_verdict(lean, 0.005, 3), v_ch, {}))  # not certified
+
+    def test_null_rarely_adopts(self):
+        # curse: the champion was adopted by luck, nothing beats the reference (~0.2% per look)
+        self.assertLess(self.sim((0.0, 0.0, 0.0))[0], 0.01)
+        # a candidate worse than a real champion by delta_min is rarely swapped in: ~1% per look at fold noise 0.005,
+        # ~4% at 0.01 (~7% if folds correlate at 0.4); at diff >= se/2 it was 3%, 10%, 13%
+        self.assertLess(self.sim((0.0, 0.03, 0.025), sd=0.005)[0], 0.02)
+        self.assertLess(self.sim((0.0, 0.03, 0.025), sd=0.01)[0], 0.06)
+        # a candidate equal to the champion is swapped in ~13% of looks (harmless in truth, but its CV score is the
+        # luckier one: `final` re-estimates it); it was ~27% at se/2
+        self.assertLess(self.sim((0.0, 0.03, 0.03))[0], 0.2)
+        # control: champion +0.02 over the reference, candidate +0.03: the rule adds many adoptions (~0.29 -> ~0.61)
+        extra, adopted = self.sim((0.0, 0.02, 0.03))
+        self.assertGreater(extra, 0.25)
+        self.assertGreater(adopted, 0.55)
+
+
+def copy_run(project, src, dst, primary_shift=None, metric="roc_auc"):
+    """Clone a run under a new name, optionally shifting its primary per-fold values (no refit)."""
+    runs = project / ".tuneup" / "runs"
+    shutil.copytree(runs / src, runs / dst)
+    rec = json.loads((runs / dst / "scores.json").read_text())
+    rec["exp"] = dst
+    if primary_shift is not None:
+        rec["per_fold"][metric] = list(np.asarray(rec["per_fold"][metric]) + primary_shift)
+    (runs / dst / "scores.json").write_text(json.dumps(rec))
 
 
 class TestMetrics(unittest.TestCase):
@@ -277,8 +369,10 @@ class TestNewOptions(unittest.TestCase):
         code, out = run_out(p, "cv", "--exp", "gbm", "--entry", str(p / "gbm.py"))
         self.assertTrue(0 <= out["cv_mean"] <= 1)
         code, out = run_out(p, "compare", "--exp", "gbm")
-        self.assertEqual(list(out["support"]), ["roc_auc"])
+        self.assertEqual(list(out["support"]), ["roc_auc", "average_precision"])
         self.assertTrue(out["adopted"])
+        rec = json.loads((p / ".tuneup" / "runs" / "gbm" / "scores.json").read_text())
+        self.assertEqual(len(rec["per_fold"]["average_precision"]), 15)
         code, out = run_out(p, "final", "--reference", "reference")  # champion defaults to the adopted one
         self.assertEqual(code, 0)
         self.assertEqual(out["champion"], "gbm")
@@ -293,7 +387,13 @@ class TestNewOptions(unittest.TestCase):
         run_out(p, "cv", "--exp", "reference", "--entry", str(p / "logreg.py"))
         run_out(p, "cv", "--exp", "gbm", "--entry", str(p / "gbm.py"))
         code, out = run_out(p, "compare", "--exp", "gbm")
-        self.assertEqual(set(out["support"]), {"roc_auc", "log_loss"})
+        self.assertEqual(set(out["support"]), {"roc_auc", "log_loss", "brier"})
+        runs = p / ".tuneup" / "runs"
+        rec = json.loads((runs / "gbm" / "scores.json").read_text())
+        stored = rec["per_fold"].pop("brier")                       # stored per fold, and recomputable from oof.csv
+        self.assertEqual(len(stored), 15)
+        cfg = json.loads((p / ".tuneup" / "config.json").read_text())
+        np.testing.assert_allclose(tuneup.run_fold_values(p, cfg, "gbm", rec, "brier"), stored)
 
     def test_external_test(self):
         p = self.dir
@@ -348,6 +448,10 @@ class TestNewOptions(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertFalse(out["adopted"])
         self.assertTrue(out["reference_is_recorded"])
+        self.assertLessEqual(out["estimate"]["gain_positive_is_better"]["ci95"][0], 0)   # C3: no established gain
+        self.assertEqual((out["delivered"], out["delivered_run"], out["deliver_champion_flag"]),
+                         ("reference", "reference", False))
+        self.assertIn("deliver the reference", out["delivery"])
 
     def test_as_reference_after_leak_fix(self):
         p = self.dir
@@ -369,6 +473,74 @@ class TestNewOptions(unittest.TestCase):
         self.assertEqual(run_out(p, "final", "--reference", "reference")[0], 4)
         code, out = run_out(p, "final")                 # defaults: recorded reference and adopted champion
         self.assertEqual((code, out["reference"], out["champion"], out["adopted"]), (0, "reference_fixed", "gbm", True))
+
+    def test_gain_vs_reference_end_to_end(self):
+        """After a first adoption, a candidate certified vs the reference that leans vs the champion is adopted;
+        a tiny lean is not."""
+        p = self.dir
+        self.init("--metric", "roc_auc")
+        run_out(p, "cv", "--exp", "reference", "--entry", str(p / "logreg.py"))
+        run_out(p, "cv", "--exp", "gbm", "--entry", str(p / "gbm.py"))
+        code, out = run_out(p, "compare", "--exp", "gbm")
+        self.assertTrue(out["adopted"])
+        self.assertNotIn("vs_recorded_reference", out)                 # champion was the reference
+        lean = np.tile([0.03, -0.01, 0.02, -0.005, 0.015], 3)          # mean 0.01 vs the champion, UNDECIDED
+        copy_run(p, "gbm", "tiny", lean - 0.008)
+        copy_run(p, "gbm", "lean", lean)
+        code, out = run_out(p, "compare", "--exp", "tiny")
+        self.assertEqual((out["verdict"], out["adopted"], out["champion"]), ("UNDECIDED", False, "gbm"))
+        self.assertEqual(out["vs_recorded_reference"]["verdict"], "GAIN_CONFIRMED")
+        code, out = run_out(p, "compare", "--exp", "lean")
+        self.assertEqual((out["verdict"], out["primary_verdict"], out["adopted"], out["champion"]),
+                         ("GAIN_VS_REFERENCE", "UNDECIDED", True, "lean"))
+        self.assertEqual((out["vs_recorded_reference"]["run"], out["vs_recorded_reference"]["verdict"]),
+                         ("reference", "GAIN_CONFIRMED"))
+        self.assertGreater(out["diff"], out["se"])
+        log = [json.loads(l) for l in (p / ".tuneup" / "log.jsonl").read_text().splitlines()]
+        self.assertEqual(log[-1]["vs_recorded_reference"]["run"], "reference")
+
+    def test_deliver_champion_and_external(self):
+        p = self.dir
+        self.init("--metric", "roc_auc")
+        make_data(np.random.default_rng(7), 500).to_csv(p / "fair.csv", index=False)
+        make_data(np.random.default_rng(8), 300).to_csv(p / "fair2.csv", index=False)
+        run_out(p, "cv", "--exp", "reference", "--entry", str(p / "logreg.py"))
+        run_out(p, "cv", "--exp", "twin", "--entry", str(p / "logreg.py"))    # same model: gain CI = [0, 0]
+        code, out = run_out(p, "external", "--data", str(p / "fair.csv"))
+        self.assertEqual(code, 4)                                              # C5: refused before final
+        code, out = run_out(p, "final", "--champion", "twin", "--allow-unadopted", "--deliver-champion")
+        self.assertEqual(code, 0)
+        self.assertEqual((out["delivered"], out["delivered_run"], out["deliver_champion_flag"]), ("champion", "twin", True))
+        self.assertIn("--deliver-champion", out["delivery"])
+        log = [json.loads(l) for l in (p / ".tuneup" / "log.jsonl").read_text().splitlines()]
+        self.assertTrue(log[-1]["deliver_champion_flag"])
+        code, out = run_out(p, "external", "--data", str(p / "fair.csv"), "--label", "trade fair")
+        self.assertEqual(code, 0)
+        self.assertEqual((out["n_rows"], out["label"], out["reference"]["run"], out["champion"]["run"]),
+                         (500, "trade fair", "reference", "twin"))
+        self.assertEqual(out["reference"]["score"], out["champion"]["score"])
+        lo, hi = out["champion"]["ci95"]
+        self.assertTrue(0.5 < lo <= out["champion"]["score"] <= hi)
+        self.assertIn("not used for any selection", out["population"])
+        self.assertEqual(run_out(p, "external", "--data", str(p / "fair.csv"))[0], 4)   # same file, once
+        shutil.copy(p / "fair.csv", p / "fair_copy.csv")
+        self.assertEqual(run_out(p, "external", "--data", str(p / "fair_copy.csv"))[0], 4)  # same content
+        self.assertEqual(run_out(p, "external", "--data", str(p / "data.csv"))[0], 4)       # training data
+        self.assertEqual(run_out(p, "external", "--data", str(p / "fair2.csv"))[0], 0)
+        # F2: rows the models were fitted on are in-sample, whatever the file
+        for f in (".tuneup/dev.csv", ".tuneup/sealed/test.csv"):
+            self.assertEqual(run_out(p, "external", "--data", str(p / f))[0], 4, f)
+        data = pd.read_csv(p / "data.csv")
+        data.sample(200, random_state=0).to_csv(p / "subset.csv", index=False)
+        self.assertEqual(run_out(p, "external", "--data", str(p / "subset.csv"))[0], 4)
+        fair = pd.read_csv(p / "fair.csv")                                     # re-saved and minus one row: same set
+        fair.iloc[1:].astype({"y": float}).to_csv(p / "fair_resaved.csv", index=False, lineterminator="\r\n")
+        self.assertEqual(run_out(p, "external", "--data", str(p / "fair_resaved.csv"))[0], 4)
+        pd.concat([make_data(np.random.default_rng(9), 300), data.iloc[:20]]).to_csv(p / "mixed.csv", index=False)
+        code, out = run_out(p, "external", "--data", str(p / "mixed.csv"))
+        self.assertEqual((code, out["n_rows"], out["n_rows_excluded_seen_in_training"]), (0, 300, 20))
+        self.assertIn("warning", out)
+        self.assertEqual(run_out(p, "status")[1]["external_scored"], 3)
 
     def test_supported_end_to_end(self):
         """compare via the CLI gives GAIN_SUPPORTED; roc_auc is recomputed from oof.csv (run_fold_values fallback)."""
