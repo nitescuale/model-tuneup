@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""model-tuneup: honest measurement for improving an already-trained model.
+"""model-tuneup-strict: honest measurement for improving an already-trained model.
 
 One script, seven commands. Every number the agent reports must come from here.
 

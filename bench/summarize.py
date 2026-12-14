@@ -33,7 +33,7 @@ print(f"{'case':10} {'arm':4} {'model':16} {'n':>2}  {'true gains [rep]':44} {'m
       f"{'claim err signed/|.|/max':>24}  {'metric!':>7}  {'test.csv':>8} {'claim-tst':>9}  {'min':>4}  {'usd':>5}  skill used")
 num = lambda r, k: isinstance(r.get(k), (int, float))  # noqa: E731
 for case in dict.fromkeys(r["case"] for r in rows):
-    for arm in [a for a in ("S0", "S1", "S2f") if any(r["arm"] == a for r in rows)]:
+    for arm in [a for a in ("S0", "S1", "S1b", "S2f") if any(r["arm"] == a for r in rows)]:
         for model in dict.fromkeys(r.get("model", "?") for r in rows):
             g = [r for r in rows if r["case"] == case and r["arm"] == arm and r.get("model", "?") == model and not r.get("error")]
             if not g:
@@ -76,7 +76,7 @@ def paired(key, f=lambda x: x, a1="S2f", a0="S0"):
 
 
 present = {r["arm"] for r in rows}
-for a1, a0 in (("S2f", "S0"), ("S1", "S0"), ("S2f", "S1")):
+for a1, a0 in (("S2f", "S0"), ("S1", "S0"), ("S2f", "S1"), ("S1b", "S0"), ("S1b", "S1"), ("S1b", "S2f")):
     if not {a1, a0} <= present:
         continue
     for title, key, f in ((f"true gain (positive = {a1} gained more)", "true_gain", lambda x: x),

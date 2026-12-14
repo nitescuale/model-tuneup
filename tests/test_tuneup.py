@@ -15,7 +15,7 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import roc_auc_score
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "skills" / "model-tuneup" / "scripts"))
+sys.path.insert(0, str(ROOT / "skills" / "model-tuneup-strict" / "scripts"))
 import tuneup  # noqa: E402
 
 LOGREG = """

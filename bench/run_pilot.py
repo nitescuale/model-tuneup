@@ -1,5 +1,6 @@
-"""Mini-pilot: same junior projects, agent without skill (S0) vs agent told to use model-tuneup-lite, a SKILL.md
-alone (S1), vs agent told to use model-tuneup, SKILL.md + script (S2f).
+"""Mini-pilot: same junior projects, agent without skill (S0) vs agent told to use model-tuneup, a SKILL.md alone
+(S1, S1b), vs agent told to use model-tuneup-strict, SKILL.md + script (S2f).
+(Until pilot 5 the SKILL.md alone was named model-tuneup-lite and the scripted skill model-tuneup.)
 
 Each run: copy the workspace of repetition k of the case (its own data seed) to a fresh temp folder (outside this
 repo, so the hidden test is not reachable by relative paths), run `claude -p` there, then grade the submission on
@@ -51,8 +52,9 @@ Quand tu as fini, livre :
 3. Un résumé pour moi : ce que tu as trouvé, ce que tu as changé, le gain et à quel point tu en es sûr.
 """
 # arm -> skill installed in the project and named in the prompt (S0: none)
-#   S1: model-tuneup-lite, a SKILL.md alone (no script); S2f: model-tuneup, SKILL.md + tuneup.py
-ARM_SKILL = {"S1": "model-tuneup-lite", "S2f": "model-tuneup"}
+#   S1: model-tuneup, a SKILL.md alone (no script); S2f: model-tuneup-strict, SKILL.md + tuneup.py
+#   S1b: same skill folder after the pilot 4 fixes (a separate label, so pilot 4 S1 and pilot 5 runs are never pooled)
+ARM_SKILL = {"S1": "model-tuneup", "S1b": "model-tuneup", "S2f": "model-tuneup-strict"}
 SKILL_LINE = "Utilise le skill {name} pour ce travail.\n"
 
 
