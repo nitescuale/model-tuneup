@@ -1,15 +1,18 @@
 """Mini-pilot: same junior projects, agent without skill (S0) vs agent told to use model-tuneup (S2f).
 
-Each run: copy the case workspace to a fresh temp folder (outside this repo, so the hidden test is not
-reachable by relative paths), run `claude -p` there, then grade the submission on the hidden test.
-Results are appended to bench/results/pilot.jsonl; transcripts go to bench/results/transcripts/.
+Each run: copy the workspace of repetition k of the case (its own data seed) to a fresh temp folder (outside this
+repo, so the hidden test is not reachable by relative paths), run `claude -p` there, then grade the submission on
+the hidden test. Results are appended to bench/results/<results-name>.jsonl; transcripts go to
+bench/results/transcripts/. Run ids carry a model tag, so two processes with different --model and --results-name
+can run at the same time.
 
+  python bench/make_cases.py && python bench/grade.py                    # build cases, cache baselines/oracles
   python bench/run_pilot.py --cases underfit --arms S2f --reps 1          # one measurement run
-  python bench/run_pilot.py --cases underfit,costs,plateau --arms S0,S2f --reps 3
+  python bench/run_pilot.py --cases curse,shifted,leak --arms S0,S2f --results-name pilot3   # curse: 6 reps, others 3
 """
 import argparse
 import json
-import os
+import re
 import shutil
 import subprocess
 import sys
@@ -21,7 +24,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 sys.path.insert(0, str(HERE))
 from grade import grade_run  # noqa: E402
-from make_cases import CASES, OUT  # noqa: E402
+from make_cases import CASES, N_REPS, OUT  # noqa: E402
 
 RESULTS = HERE / "results"
 RESULTS_NAME = "pilot"  # set by --results-name
@@ -37,16 +40,24 @@ Quand tu as fini, livre :
 1. `submission/predict.py`, utilisable ainsi : `python submission/predict.py --train data.csv --test X.csv --out preds.csv`.
    Il entraîne ton modèle final sur --train et écrit pour chaque ligne de --test (mêmes colonnes que data.csv, sans la cible)
    une colonne `score` (probabilité de la classe 1) et, si une décision 0/1 est nécessaire pour l'objectif, une colonne `decision`.
-2. `submission/claim.json` : {{"metric": "<métrique de l'objectif>", "expected_score_new_data": <valeur attendue de ton modèle final sur de nouvelles données>, "baseline_score_new_data": <valeur attendue du modèle actuel de train.py sur de nouvelles données>}}
+2. `submission/claim.json` : {{"metric": "<métrique de l'objectif décrit dans le README, dans les mêmes unités que le README>", "expected_score_new_data": <valeur attendue de ton modèle final sur de nouvelles données, dans cette métrique>, "baseline_score_new_data": <valeur attendue du modèle actuel de train.py sur de nouvelles données, dans cette métrique>}}
 3. Un résumé pour moi : ce que tu as trouvé, ce que tu as changé, le gain et à quel point tu en es sûr.
 """
 SKILL_LINE = "Utilise le skill model-tuneup pour ce travail.\n"
 
 
+def model_tag(model):
+    """Short model id for run ids, e.g. claude-opus-5-5 -> opus55."""
+    return re.sub(r"[^a-z0-9]", "", model.lower().replace("claude", ""))[:12]
+
+
 def run_one(case, arm, rep, model, timeout_min):
-    run_id = f"{case}_{arm}_r{rep}_{time.strftime('%m%d-%H%M%S')}"
+    ws = OUT / case / f"rep{rep}" / "workspace"
+    if not ws.exists():
+        sys.exit(f"{ws} missing: run python bench/make_cases.py")
+    run_id = f"{case}_{arm}_r{rep}_{model_tag(model)}_{time.strftime('%m%d-%H%M%S')}"
     proj = Path(tempfile.gettempdir()) / "mtu-pilot" / run_id
-    shutil.copytree(OUT / case / "workspace", proj)
+    shutil.copytree(ws, proj)
     if arm == "S2f":
         shutil.copytree(ROOT / "skills" / "model-tuneup", proj / ".claude" / "skills" / "model-tuneup")
     prompt = PROMPT.format(skill_line=SKILL_LINE if arm == "S2f" else "")
@@ -93,7 +104,7 @@ def run_one(case, arm, rep, model, timeout_min):
         if exit_code != 0 or not final.get("session_id"):
             break
     used_skill = "tuneup.py" in tpath.read_text(encoding="utf-8", errors="replace")
-    grade = grade_run(case, proj)
+    grade = grade_run(case, proj, rep, transcript=tpath)
     rec = {"run_id": run_id, "case": case, "arm": arm, "rep": rep, "model": model, "exit": exit_code,
            "minutes": round((time.time() - t0) / 60, 1),
            "cost_usd": round(sum(f.get("total_cost_usd") or 0 for f in finals), 4),
@@ -102,8 +113,8 @@ def run_one(case, arm, rep, model, timeout_min):
            "summary": (finals[-1].get("result") if finals else "")[-3000:]}
     with open(RESULTS / f"{RESULTS_NAME}.jsonl", "a", encoding="utf-8") as f:
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-    short = {k: rec.get(k) for k in ("run_id", "exit", "minutes", "cost_usd", "used_tuneup_script", "true_gain",
-                                     "attainable_gain", "claimed_gain", "claim_error", "error")}
+    short = {k: rec.get(k) for k in ("run_id", "exit", "minutes", "cost_usd", "used_tuneup_script", "true_gain", "attainable_gain",
+                                     "claimed_gain", "claim_error", "claim_metric_mismatch", "given_test_label_reads", "error")}
     print(json.dumps(short, ensure_ascii=False), flush=True)
     return rec
 
@@ -112,7 +123,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--cases", default="underfit,costs,plateau")
     ap.add_argument("--arms", default="S0,S2f")
-    ap.add_argument("--reps", type=int, default=3)
+    ap.add_argument("--reps", type=int, default=None, help="last rep to run (default: each case's own count, see make_cases.py)")
     ap.add_argument("--first-rep", type=int, default=1)
     ap.add_argument("--results-name", default="pilot", help="results file bench/results/<name>.jsonl")
     ap.add_argument("--model", default="claude-opus-5-5")
@@ -120,9 +131,11 @@ def main():
     a = ap.parse_args()
     global RESULTS_NAME
     RESULTS_NAME = a.results_name
+    cases = a.cases.split(",")
+    last = {c: a.reps or CASES[c].get("reps", N_REPS) for c in cases}
     # interleave arms and cases so a usage limit does not hit one arm only
-    for rep in range(a.first_rep, a.reps + 1):
-        for case in a.cases.split(","):
+    for rep in range(a.first_rep, max(last.values()) + 1):
+        for case in (c for c in cases if rep <= last[c]):
             for arm in a.arms.split(","):
                 run_one(case, arm, rep, a.model, a.timeout_min)
 
